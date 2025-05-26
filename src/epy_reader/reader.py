@@ -21,7 +21,9 @@ from epy_reader.config import Config
 from epy_reader.ebooks import Azw, Ebook, Epub, Mobi
 from epy_reader.lib import resolve_path
 from epy_reader.models import (
+    AppData,
     Direction,
+    FileHistory,
     InlineStyle,
     Key,
     LettersCount,
@@ -64,6 +66,10 @@ class Reader:
 
         self.seamless = self.setting.SeamlessBetweenChapters
 
+        # Initialize FileHistory instance
+        history_file_path = os.path.join(config.prefix, "epy_history.txt")
+        self.file_history = FileHistory(history_file_path)
+
         # keys that will make
         # windows exit and return the said key
         self._win_keys = (
@@ -76,6 +82,11 @@ class Reader:
 
         # screen initialization
         self.screen = screen
+        # screen color
+        self.is_color_supported = curses.has_colors()
+
+        curses.noecho()
+        curses.cbreak()
         self.screen.keypad(True)
         safe_curs_set(0)
         if self.setting.MouseSupport:
@@ -83,20 +94,8 @@ class Reader:
         # curses.mouseinterval(0)
         self.screen.clear()
 
-        # screen color
-        self.is_color_supported: bool = False
-        try:
-            curses.use_default_colors()
-            curses.init_pair(1, self.setting.DefaultColorFG, self.setting.DefaultColorBG)
-            curses.init_pair(2, self.setting.DarkColorFG, self.setting.DarkColorBG)
-            curses.init_pair(3, self.setting.LightColorFG, self.setting.LightColorBG)
-            self.screen.bkgd(curses.color_pair(1))
-            self.is_color_supported = True
-        except:
-            self.is_color_supported = False
-
         # show loader and start heavy resources processes
-        self.show_loader(subtext="initalizing ebook")
+        self.show_loader(subtext="initializing ebook")
 
         # main ebook object
         self.ebook = ebook
@@ -246,7 +245,7 @@ class Reader:
             os.remove(path)
         return k
 
-    def show_loader(self, *, loader_str: str = "\u231B", subtext: Optional[str] = None):
+    def show_loader(self, *, loader_str: str = "\u231b", subtext: Optional[str] = None):
         self.screen.clear()
         rows, cols = self.screen.getmaxyx()
         middle_row = (rows - 1) // 2
@@ -365,73 +364,102 @@ class Reader:
                  Key if curses.KEY_RESIZE triggered
                  str for successful input
         """
-        # prevent pad hole when prompting for input while
-        # other window is active
-        # pad.refresh(y, 0, 0, x, rows-2, x+width)
         rows, cols = self.screen.getmaxyx()
+
+        # Create a new window for the prompt at the bottom of the screen
+        # This window will overlay whatever is beneath it.
         stat = curses.newwin(1, cols, rows - 1, 0)
         if self.is_color_supported:
             stat.bkgd(self.screen.getbkgd())
         stat.keypad(True)
-        curses.echo(True)
-        safe_curs_set(2)
+        curses.echo(True)  # Re-enable echoing for this specific input window
+        safe_curs_set(2)  # Make cursor visible
 
         init_text = ""
+        self.file_history.reset_index()  # Reset history index for a new prompt
 
-        stat.addstr(0, 0, prompt, curses.A_REVERSE)
-        stat.addstr(0, len(prompt), init_text)
-        stat.refresh()
+        self._draw_prompt_line(stat, prompt, init_text, cols)
 
         try:
             while True:
-                # NOTE: getch() only handles ascii
-                # to handle wide char like: é, use get_wch()
                 ipt = Key(stat.get_wch())
-                # get_wch() return ambiguous type
-                # str for string input but int for function or special keys
-                # if type(ipt) == str:
-                #     ipt = ord(ipt)
 
-                if ipt == Key(27):
+                if ipt == Key(27):  # ESC
                     stat.clear()
                     stat.refresh()
                     curses.echo(False)
                     safe_curs_set(0)
                     return NoUpdate()
-                elif ipt == Key(10):
+                elif ipt == Key(10):  # Enter
                     stat.clear()
                     stat.refresh()
                     curses.echo(False)
                     safe_curs_set(0)
-                    return init_text if init_text else NoUpdate()
+                    self.file_history.add_command(init_text)  # Add to history
+                    return init_text
+                    # The original returned NoUpdate() for empty init_text,
+                    # so you can add: `else: return NoUpdate()` if needed.
                 elif ipt in (Key(8), Key(127), Key(curses.KEY_BACKSPACE)):
                     init_text = init_text[:-1]
                 elif ipt == Key(curses.KEY_RESIZE):
+                    # Handle resize - return the key to the main loop to re-layout
                     stat.clear()
                     stat.refresh()
                     curses.echo(False)
                     safe_curs_set(0)
                     return Key(curses.KEY_RESIZE)
-                # elif len(init_text) <= maxlen:
+                elif ipt == Key(curses.KEY_UP):
+                    # Navigate up in history
+                    history_item = self.file_history.navigate_up(init_text)
+                    if history_item is not None:
+                        init_text = history_item
+                elif ipt == Key(curses.KEY_DOWN):
+                    # Navigate down in history
+                    history_item = self.file_history.navigate_down()
+                    if history_item is not None:  # Can be empty string if at bottom/no history
+                        init_text = history_item
                 else:
-                    init_text += ipt.char
+                    # If any other character is typed, it's a new input.
+                    # This also resets history navigation.
+                    self.file_history.reset_index()
+                    init_text += ipt.char  # Append the character
 
-                stat.clear()
-                stat.addstr(0, 0, prompt, curses.A_REVERSE)
-                stat.addstr(
-                    0,
-                    len(prompt),
-                    init_text
-                    if len(prompt + init_text) < cols
-                    else "..." + init_text[len(prompt) - cols + 4 :],
-                )
-                stat.refresh()
+                # Redraw the prompt line within its own window
+                self._draw_prompt_line(stat, prompt, init_text, cols)
         except KeyboardInterrupt:
             stat.clear()
             stat.refresh()
             curses.echo(False)
             safe_curs_set(0)
             return NoUpdate()
+        finally:
+            # Ensure curses.echo is off and cursor is hidden after any exit path
+            curses.echo(False)
+            safe_curs_set(0)
+
+    def _draw_prompt_line(self, window, prompt, text, max_cols):
+        """Helper to draw the input line, handling truncation."""
+        window.clear()  # Clear only this prompt window
+
+        # Calculate actual displayed text length including prompt
+        full_line_len = len(prompt) + len(text)
+
+        # Determine how much of the input text to display
+        display_text = text
+        if full_line_len > max_cols:
+            # Calculate how many characters of text we can show after prompt and "..."
+            available_text_width = max_cols - len(prompt) - 3  # 3 for "..."
+            if available_text_width < 0:  # If prompt itself is too long
+                display_text = ""  # No space for text
+            else:
+                display_text = "..." + text[len(text) - available_text_width :]
+
+        window.addstr(0, 0, prompt, curses.A_REVERSE)
+        window.addstr(0, len(prompt), display_text)
+
+        # Position cursor at the end of the displayed text
+        window.move(0, len(prompt) + len(display_text))
+        window.refresh()  # Only refresh this specific window
 
     def searching(
         self, board: InfiniBoard, src: Sequence[str], reading_state: ReadingState, tot
@@ -494,8 +522,12 @@ class Reader:
                 while True:
                     if s in self.keymap.Quit:
                         self.search_data = None
-                        self.screen.clear()
-                        self.screen.refresh()
+                        # for i in found:
+                        #     pad.chgat(i[0], i[1], i[2], pad.getbkgd())
+                        board.feed_temporary_style()
+                        # pad.format()
+                        # self.screen.clear()
+                        # self.screen.refresh()
                         return reading_state
                     # TODO: maybe >= 0?
                     elif s == Key("n") and reading_state.content_index == 0:
@@ -703,12 +735,12 @@ class Reader:
     def cleanup(self) -> None:
         self.ebook.cleanup()
 
+        self.file_history.save_history()
+
         if isinstance(self._process_counting_letter, multiprocessing.Process):
             if self._process_counting_letter.is_alive():
                 self._process_counting_letter.terminate()
                 # weird python multiprocessing issue, need to call .join() before .close()
-                # ValueError: Cannot close a process while it is still running.
-                # You should first call join() or terminate().
                 self._process_counting_letter.join()
                 self._process_counting_letter.close()
 
@@ -1415,9 +1447,11 @@ class Reader:
                             return dataclasses.replace(
                                 marked_reading_state,
                                 textwidth=reading_state.textwidth,
-                                rel_pctg=None
-                                if marked_reading_state.textwidth == reading_state.textwidth
-                                else marked_reading_state.rel_pctg,
+                                rel_pctg=(
+                                    None
+                                    if marked_reading_state.textwidth == reading_state.textwidth
+                                    else marked_reading_state.rel_pctg
+                                ),
                                 section="",
                             )
                         else:
