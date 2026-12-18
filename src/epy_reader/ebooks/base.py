@@ -3,6 +3,8 @@ from typing import Tuple, Union
 
 from epy_reader.models import BookMetadata, TocEntry
 
+MAX_BOOK_FILE_BYTES = 512 * 1024 * 1024
+
 
 class Ebook:
     def __init__(self, fileepub: str):

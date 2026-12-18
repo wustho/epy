@@ -227,6 +227,8 @@ class AppData:
             prefix = os.path.join(userdir, ".epy")
 
         if prefix:
-            os.makedirs(prefix, exist_ok=True)
+            os.makedirs(prefix, mode=0o700, exist_ok=True)
+            if os.name == "posix":
+                os.chmod(prefix, 0o700)
 
         return prefix

@@ -1,3 +1,4 @@
+import os
 from typing import Any, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
@@ -61,3 +62,18 @@ def resolve_path(current_dir: str, relative_path: str) -> str:
     # can also using os.path.normpath()
     # but if the image in zipfile then posix path is mandatory
     return urljoin(current_dir, relative_path)
+
+
+def resolve_inside(root: str, relative_path: str) -> str:
+    """Resolve a file path and reject targets outside a trusted directory."""
+    if ".." in relative_path.replace("\\", "/").split("/"):
+        raise ValueError("Path traversal is not allowed.")
+    root_path = os.path.realpath(root)
+    target_path = os.path.realpath(os.path.join(root_path, relative_path))
+    try:
+        common_path = os.path.commonpath((root_path, target_path))
+    except ValueError as e:
+        raise ValueError("Path is outside the allowed directory.") from e
+    if os.path.normcase(common_path) != os.path.normcase(root_path):
+        raise ValueError("Path is outside the allowed directory.")
+    return target_path

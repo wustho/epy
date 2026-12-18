@@ -1,26 +1,46 @@
 name: Build and Release Windows Binary
 
 on:
-  workflow_dispatch:
   push:
     tags:
       - v**
 
 jobs:
-  deploy:
+  build:
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v2
-      - uses: actions/setup-python@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install windows-curses pyinstaller
+          python -m pip install . pyinstaller==6.22.3
+          python -m pip install poetry==1.8.5
+          poetry install --no-interaction
+      - name: Run tests
+        run: poetry run pytest -q
       - name: Build binary
         run: |
-          pyinstaller --onefile --name epy-win epy.py
+          pyinstaller --onefile --name epy-win src/epy_reader/__main__.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: epy-win
+          path: dist/epy-win.exe
+
+  release:
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: epy-win
+          path: dist/
       - name: Release Windows Binary
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: ./dist/epy-win.exe
-          token: ${{ secrets.GITHUB_TOKEN }}

@@ -3,15 +3,21 @@ import os
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import unquote, urljoin
 
-from epy_reader.ebooks.base import Ebook
+from epy_reader.ebooks.base import MAX_BOOK_FILE_BYTES, Ebook
 from epy_reader.models import BookMetadata, TocEntry
-
 
 # TODO: to be deprecated
 DEBUG = False
+
+MAX_ARCHIVE_ENTRIES = 10000
+MAX_ARCHIVE_TOTAL_BYTES = 512 * 1024 * 1024
+MAX_ARCHIVE_MEMBER_BYTES = 64 * 1024 * 1024
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_XML_BYTES = 10 * 1024 * 1024
 
 
 class Epub(Ebook):
@@ -27,7 +33,15 @@ class Epub(Ebook):
 
     def __init__(self, fileepub: str):
         self.path: str = os.path.abspath(fileepub)
-        self.file: Union[zipfile.ZipFile, str] = zipfile.ZipFile(fileepub, "r")
+        if os.path.getsize(fileepub) > MAX_BOOK_FILE_BYTES:
+            raise ValueError("EPUB exceeds the input file size limit.")
+        archive = zipfile.ZipFile(fileepub, "r")
+        self.file: Union[zipfile.ZipFile, str] = archive
+        try:
+            self._validate_archive()
+        except Exception:
+            archive.close()
+            raise
 
         # populate these attributes
         # by calling self.initialize()
@@ -36,10 +50,53 @@ class Epub(Ebook):
 
     def get_meta(self) -> BookMetadata:
         assert isinstance(self.file, zipfile.ZipFile)
-        # why self.file.read(self.root_filepath) problematic
-        # content_opf = ET.fromstring(self.file.open(self.root_filepath).read())
-        content_opf = ET.parse(self.file.open(self.root_filepath))
+        content_opf = ET.ElementTree(
+            ET.fromstring(self._read_member(self.root_filepath, MAX_XML_BYTES))
+        )
         return Epub._get_metadata(content_opf)
+
+    def _validate_archive(self) -> None:
+        assert isinstance(self.file, zipfile.ZipFile)
+        infos = self.file.infolist()
+        if len(infos) > MAX_ARCHIVE_ENTRIES:
+            raise ValueError("EPUB contains too many archive entries.")
+
+        total_size = 0
+        seen_names = set()
+        for info in infos:
+            name = info.filename
+            posix_path = PurePosixPath(name)
+            windows_path = PureWindowsPath(name)
+            if (
+                name in seen_names
+                or "\\" in name
+                or posix_path.is_absolute()
+                or windows_path.is_absolute()
+                or windows_path.drive
+                or ".." in posix_path.parts
+            ):
+                raise ValueError("EPUB contains an unsafe or duplicate archive path.")
+            seen_names.add(name)
+
+            if info.file_size < 0 or info.file_size > MAX_ARCHIVE_MEMBER_BYTES:
+                raise ValueError("EPUB contains an archive member that exceeds the size limit.")
+            total_size += info.file_size
+            if total_size > MAX_ARCHIVE_TOTAL_BYTES:
+                raise ValueError("EPUB exceeds the total uncompressed size limit.")
+            if info.file_size and (
+                info.compress_size == 0 or info.file_size / info.compress_size > 1000
+            ):
+                raise ValueError(
+                    "EPUB contains an archive member with an excessive compression ratio."
+                )
+
+    def _read_member(self, name: str, max_bytes: int) -> bytes:
+        assert isinstance(self.file, zipfile.ZipFile)
+        with self.file.open(name) as member:
+            content = member.read(max_bytes + 1)
+        if len(content) > max_bytes:
+            raise ValueError(f"EPUB member exceeds the size limit: {name}")
+        return content
 
     @staticmethod
     def _get_metadata(content_opf: ET.ElementTree) -> BookMetadata:
@@ -141,7 +198,9 @@ class Epub(Ebook):
     def initialize(self) -> None:
         assert isinstance(self.file, zipfile.ZipFile)
 
-        container = ET.parse(self.file.open("META-INF/container.xml"))
+        container = ET.ElementTree(
+            ET.fromstring(self._read_member("META-INF/container.xml", MAX_XML_BYTES))
+        )
         rootfile_elem = container.find("CONT:rootfiles/CONT:rootfile", Epub.NAMESPACE)
         assert rootfile_elem is not None
         self.root_filepath = rootfile_elem.attrib["full-path"]
@@ -151,7 +210,9 @@ class Epub(Ebook):
             else ""
         )
 
-        content_opf = ET.parse(self.file.open(self.root_filepath))
+        content_opf = ET.ElementTree(
+            ET.fromstring(self._read_member(self.root_filepath, MAX_XML_BYTES))
+        )
         version = content_opf.getroot().get("version")
 
         contents = Epub._get_contents(content_opf)
@@ -170,14 +231,14 @@ class Epub(Ebook):
         relative_toc_path = relative_toc.get("href")
         assert relative_toc_path is not None
         toc_path = self.root_dirpath + relative_toc_path
-        toc = ET.parse(self.file.open(toc_path)).getroot()
+        toc = ET.fromstring(self._read_member(toc_path, MAX_XML_BYTES))
         self.toc_entries = Epub._get_tocs(toc, version, contents)  # *self.contents (absolute path)
 
     def get_raw_text(self, content_path: Union[str, ET.Element]) -> str:
         assert isinstance(self.file, zipfile.ZipFile)
         assert isinstance(content_path, str)
 
-        max_tries: Optional[int] = None  # 1 if DEBUG else None
+        max_tries = 3
 
         # use try-except block to catch
         # zlib.error: Error -3 while decompressing data: invalid distance too far back
@@ -185,18 +246,19 @@ class Epub(Ebook):
         tries = 0
         while True:
             try:
-                content = self.file.open(content_path).read()
+                content = self._read_member(content_path, MAX_ARCHIVE_MEMBER_BYTES)
                 break
             except zlib.error as e:
                 tries += 1
-                if max_tries is not None and tries >= max_tries:
+                if tries >= max_tries:
                     raise e
 
         return content.decode("utf-8")
 
     def get_img_bytestr(self, impath: str) -> Tuple[str, bytes]:
         assert isinstance(self.file, zipfile.ZipFile)
-        return impath, self.file.read(impath)
+        return impath, self._read_member(impath, MAX_IMAGE_BYTES)
 
     def cleanup(self) -> None:
-        pass
+        if isinstance(self.file, zipfile.ZipFile):
+            self.file.close()
