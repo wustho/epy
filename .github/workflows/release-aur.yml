@@ -5,15 +5,19 @@ on:
   push:
     branches: [master]
     paths:
-      - epy.py
+      - src/**
       - tests/**
-      - epy_extras/**
+      - pyproject.toml
+      - poetry.lock
+      - build/**
 
 jobs:
   tests:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - name: Generate PKGBUILD
@@ -22,7 +26,8 @@ jobs:
           bash build/gen_pkgbuild.sh > ./tmp/PKGBUILD
           cat ./tmp/PKGBUILD
       - name: Publish AUR package
-        uses: KSXGitHub/github-actions-deploy-aur@v2.2.5
+        if: github.ref == 'refs/heads/master'
+        uses: KSXGitHub/github-actions-deploy-aur@695685e2a5118b5ecfc54630efde443ce58bc173 # v2.2.5
         with:
           pkgname: epy-git
           pkgbuild: ./tmp/PKGBUILD

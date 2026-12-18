@@ -4,6 +4,7 @@ import dataclasses
 import multiprocessing
 import os
 import re
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -49,9 +50,20 @@ from epy_reader.utils import (
     text_win,
 )
 
-
 # TODO: to be deprecated
 DEBUG = False
+
+
+def split_command(command: str) -> List[str]:
+    """Split a configured executable command without invoking a shell."""
+    arguments = shlex.split(command)
+    if not arguments:
+        raise ValueError("External command cannot be empty.")
+    return arguments
+
+
+def build_command(command: str, *arguments: str) -> List[str]:
+    return [*split_command(command), *arguments]
 
 
 class Reader:
@@ -194,7 +206,8 @@ class Reader:
     def ext_dict_app(self) -> Optional[str]:
         self._ext_dict_app: Optional[str] = None
 
-        if shutil.which(self.setting.DictionaryClient.split()[0]):
+        configured = shlex.split(self.setting.DictionaryClient)
+        if configured and shutil.which(configured[0]):
             self._ext_dict_app = self.setting.DictionaryClient
         else:
             for i in settings.DICT_PRESET_LIST:
@@ -210,7 +223,8 @@ class Reader:
     def image_viewer(self) -> Optional[str]:
         self._image_viewer: Optional[str] = None
 
-        if shutil.which(self.setting.DefaultViewer.split()[0]) is not None:
+        configured = shlex.split(self.setting.DefaultViewer)
+        if configured and shutil.which(configured[0]) is not None:
             self._image_viewer = self.setting.DefaultViewer
         elif sys.platform == "win32":
             self._image_viewer = "start"
@@ -228,19 +242,25 @@ class Reader:
         return self._image_viewer
 
     def open_image(self, pad, name, bstr):
-        sfx = os.path.splitext(name)[1]
+        viewer = self.image_viewer
+        if not viewer:
+            raise RuntimeError("No image viewer is available.")
+        sfx = os.path.splitext(os.path.basename(name))[1]
+        if len(sfx) > 11 or (sfx and not sfx[1:].isalnum()):
+            sfx = ""
         fd, path = tempfile.mkstemp(suffix=sfx)
         try:
             with os.fdopen(fd, "wb") as tmp:
                 # tmp.write(epub.file.read(src))
                 tmp.write(bstr)
-            # run(VWR + " " + path, shell=True)
-            subprocess.call(
-                self.image_viewer + " " + path,
-                shell=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            if sys.platform == "win32" and viewer == "start":
+                os.startfile(path)  # type: ignore[attr-defined]
+            else:
+                subprocess.call(
+                    build_command(viewer, path),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
             k = pad.getch()
         finally:
             os.remove(path)
@@ -307,19 +327,28 @@ class Reader:
         hi, wi = 5, 16
         Y, X = (rows - hi) // 2, (cols - wi) // 2
 
-        p = subprocess.Popen(
-            "{} {}".format(self.ext_dict_app, word),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            shell=True,
-        )
+        dictionary = self.ext_dict_app
+        if not dictionary:
+            raise RuntimeError("No dictionary command is available.")
 
         dictwin = curses.newwin(hi, wi, Y, X)
         dictwin.box()
         dictwin.addstr((hi - 1) // 2, (wi - 10) // 2, "Loading...")
         dictwin.refresh()
 
-        out, err = p.communicate()
+        try:
+            p = subprocess.Popen(
+                build_command(dictionary, word),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            out, err = p.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+            out, err = b"", b"Dictionary command timed out."
+        except OSError as e:
+            out, err = b"", str(e).encode("utf-8", errors="replace")
 
         dictwin.clear()
         dictwin.refresh()
@@ -327,7 +356,7 @@ class Reader:
         if err == b"":
             return "Definition: " + word.upper(), out.decode(), self.keymap.DefineWord
         else:
-            return "Error: " + self.ext_dict_app, err.decode(), self.keymap.DefineWord
+            return "Error: " + dictionary, err.decode(), self.keymap.DefineWord
 
     def show_win_choices_bookmarks(self):
         idx = 0
@@ -421,9 +450,11 @@ class Reader:
                 stat.addstr(
                     0,
                     len(prompt),
-                    init_text
-                    if len(prompt + init_text) < cols
-                    else "..." + init_text[len(prompt) - cols + 4 :],
+                    (
+                        init_text
+                        if len(prompt + init_text) < cols
+                        else "..." + init_text[len(prompt) - cols + 4 :]
+                    ),
                 )
                 stat.refresh()
         except KeyboardInterrupt:
@@ -1415,9 +1446,11 @@ class Reader:
                             return dataclasses.replace(
                                 marked_reading_state,
                                 textwidth=reading_state.textwidth,
-                                rel_pctg=None
-                                if marked_reading_state.textwidth == reading_state.textwidth
-                                else marked_reading_state.rel_pctg,
+                                rel_pctg=(
+                                    None
+                                    if marked_reading_state.textwidth == reading_state.textwidth
+                                    else marked_reading_state.rel_pctg
+                                ),
                                 section="",
                             )
                         else:

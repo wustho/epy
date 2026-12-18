@@ -105,6 +105,8 @@ You can read online books like: short stories, fan fiction, etc. using `epy` wit
 Pretty useful when you want to read with less distraction.
 `epy` will also remember your reading progress online.
 
+HTTP and HTTPS URLs are accepted, including localhost and private-LAN addresses; plain HTTP is useful for local devices and services. Redirects may use either scheme. Network reads have timeouts and HTML/image responses have size limits. URL requests honor the standard proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`).
+
 eg. You can read [Moby Dick from gutenberg](https://www.gutenberg.org/files/2701/2701-h/2701-h.htm)
 directly with:
 
@@ -141,6 +143,8 @@ List of supported engines:
 - `mimic`
 - `pico2wave`
 - `gtts-mpv` (requires both [gTTS](https://pypi.org/project/gTTS) and [MPV](https://www.mpv.io))
+
+The `gtts-mpv` engine sends the text being spoken to Google's text-to-speech service. Do not enable it for books whose contents you do not want sent to an external service.
 
 ## Dictionary
 

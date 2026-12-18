@@ -18,6 +18,8 @@ class State(AppData):
     def __init__(self):
         if not os.path.isfile(self.filepath):
             self.init_db()
+        if os.name == "posix":
+            os.chmod(self.filepath, 0o600)
 
     @property
     def filepath(self) -> str:
